@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+supabase
+google-api-python-client
+google-auth
+transformers
+torch
+protobuf
+sentencepiece
+beautifulsoup4
+lxml
+pymupdf
+python-docx
+python-dotenv

@@ -1,0 +1,42 @@
+# Dependencies & Virtual Environments
+node_modules/
+**/node_modules/
+.venv/
+**/.venv/
+venv/
+**/venv/
+env/
+
+# Build & Cache Artifacts
+dist/
+**/dist/
+dist-ssr/
+.vite/
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.local
+.DS_Store
+
+# Environment & Secrets (NEVER commit .env files)
+.env
+**/.env
+.env.*
+**/.env.*
+!.env.example
+!**/.env.example
+
+# ML Model Weights & Local Caches (download from Hugging Face instead)
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+*.ckpt
+*.h5
+*.model
+*.spm
+models/
+.cache/
+huggingface/
