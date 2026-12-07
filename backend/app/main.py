@@ -6,6 +6,7 @@ import hashlib
 import html as html_lib
 import logging
 import secrets
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -29,8 +30,10 @@ from app.poller import (
     canonical_ts,
     compute_audit_entry_hash,
     ensure_ai_guard_labels,
+    invalidate_gmail_credentials_cache,
     scan_and_upsert_message,
     sync_user_mailbox,
+    upsert_scanned_message,
 )
 from app.scanner import MODEL_NAME, scanner
 
@@ -38,21 +41,31 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("gmail_guard.api")
 
 
+async def _load_model_background() -> None:
+    """Download and initialize DeBERTa-v3 in the background so port 8000 binds immediately."""
+    try:
+        await asyncio.to_thread(scanner.load)
+        logger.info("DeBERTa-v3 model loaded successfully.")
+    except Exception as exc:
+        logger.exception("Failed to load DeBERTa-v3 model in background: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Load DeBERTa-v3 model once at startup and run the 4-second Gmail poller."""
-    await asyncio.to_thread(scanner.load)
+    """Load DeBERTa-v3 model in background at startup and run the 4-second Gmail poller."""
+    model_task = asyncio.create_task(_load_model_background())
     stop_event = asyncio.Event()
     poller_task = asyncio.create_task(background_poller_loop(stop_event))
     try:
         yield
     finally:
         stop_event.set()
-        poller_task.cancel()
-        try:
-            await poller_task
-        except asyncio.CancelledError:
-            pass
+        for task in (poller_task, model_task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         scanner.unload()
 
 
@@ -107,6 +120,10 @@ class AttackLabRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+_JWT_CACHE_TTL_SECONDS = 60.0
+_jwt_user_cache: dict[str, tuple[float, Any]] = {}
+
+
 async def _require_supabase_user(authorization: str | None = Header(default=None)) -> Any:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Missing Bearer Supabase JWT.")
@@ -114,11 +131,20 @@ async def _require_supabase_user(authorization: str | None = Header(default=None
     if not token:
         raise HTTPException(status_code=401, detail="Empty Bearer token.")
 
+    token_key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    cached = _jwt_user_cache.get(token_key)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+
     try:
         sb = get_supabase_admin()
         user_resp = await asyncio.to_thread(lambda: sb.auth.get_user(token))
         if not user_resp or not user_resp.user:
             raise HTTPException(status_code=401, detail="Invalid or expired Supabase JWT.")
+        if len(_jwt_user_cache) >= 512:
+            _jwt_user_cache.clear()
+        _jwt_user_cache[token_key] = (now + _JWT_CACHE_TTL_SECONDS, user_resp.user)
         return user_resp.user
     except HTTPException:
         raise
@@ -241,6 +267,7 @@ async def connect_gmail(
                 {"p_user_id": user_id, "p_refresh_token": token},
             ).execute()
         )
+        invalidate_gmail_credentials_cache(user_id)
     else:
         existing_res = await asyncio.to_thread(
             lambda: sb.rpc("get_gmail_refresh_token", {"p_user_id": user_id}).execute()
@@ -498,28 +525,55 @@ def _fetch_message_detail_sync(user_id: str, gmail_message_id: str) -> dict[str,
     )
     raw_bytes = decode_gmail_raw_b64(msg_resp["raw"])
     extracted = extract_email_views(raw_bytes)
-    scan_res = scanner.scan_extracted_email(extracted)
 
-    if existing_row and (existing_row.get("signal_breakdown") or {}).get("manual_override"):
+    if existing_row and existing_row.get("content_hash") == extracted["content_hash"]:
+        breakdown = existing_row.get("signal_breakdown") or {}
         final_verdict = existing_row["verdict"]
-        scan_id = existing_row["id"]
+        scan_id = existing_row.get("id")
+        att_by_name = {
+            a.get("filename"): a
+            for a in (existing_row.get("attachment_summary") or [])
+            if isinstance(a, dict) and a.get("filename")
+        }
+        for att in extracted.get("attachments") or []:
+            cached_att = att_by_name.get(att.get("filename"))
+            if cached_att:
+                att["verdict"] = cached_att.get("verdict", "clean")
+                att["score"] = cached_att.get("score", 0.0)
+                att["blocked"] = bool(cached_att.get("blocked", False))
+        scan_res = {
+            "verdict": final_verdict,
+            "final_score": float(existing_row.get("final_score") or 0.0),
+            "hidden_ratio": float(existing_row.get("hidden_ratio") or 0.0),
+            "sender_trust": float(existing_row.get("sender_trust") or 0.0),
+            "tier0_hits": breakdown.get("tier0_hits", []),
+            "owasp_tactics": breakdown.get("owasp_tactics", []),
+            "signal_breakdown": breakdown,
+        }
     else:
-        # Only append audit chain entry if this message wasn't previously recorded with same hash
-        is_new_or_changed = (
-            existing_row is None
-            or existing_row.get("content_hash") != extracted["content_hash"]
-            or existing_row.get("verdict") != scan_res["verdict"]
-        )
-        scanned = scan_and_upsert_message(
-            service,
-            user_id,
-            gmail_message_id,
-            label_ids,
-            apply_label=True,
-            record_audit=is_new_or_changed,
-        )
-        final_verdict = scanned["scan"]["verdict"]
-        scan_id = scanned["row"].get("id")
+        scan_res = scanner.scan_extracted_email(extracted)
+        if existing_row and (existing_row.get("signal_breakdown") or {}).get("manual_override"):
+            final_verdict = existing_row["verdict"]
+            scan_id = existing_row["id"]
+        else:
+            is_new_or_changed = (
+                existing_row is None
+                or existing_row.get("content_hash") != extracted["content_hash"]
+                or existing_row.get("verdict") != scan_res["verdict"]
+            )
+            scanned = upsert_scanned_message(
+                service=service,
+                user_id=user_id,
+                gmail_message_id=gmail_message_id,
+                msg_resp=msg_resp,
+                extracted=extracted,
+                scan_res=scan_res,
+                label_ids=label_ids,
+                apply_label=True,
+                record_audit=is_new_or_changed,
+            )
+            final_verdict = scanned["scan"]["verdict"]
+            scan_id = scanned["row"].get("id")
 
     gmail_labels = list(msg_resp.get("labelIds") or [])
 

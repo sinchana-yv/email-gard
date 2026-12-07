@@ -103,7 +103,8 @@ class PromptInjectionScanner:
     def score_text_chunks(self, text: str) -> tuple[float, list[dict[str, Any]]]:
         """Run chunked DeBERTa-v3 classification and return (max_prob, raw_outputs)."""
         if self._classifier is None:
-            raise RuntimeError("DeBERTa-v3 model pipeline is not loaded.")
+            # Model is still downloading/loading in background; fall back to Tier 0 rules.
+            return 0.0, []
 
         chunks = self._chunk_text(text)
         if not chunks:

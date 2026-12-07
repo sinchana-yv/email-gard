@@ -80,4 +80,10 @@ export const api = {
     request(`/api/v1/api-keys/${encodeURIComponent(keyId)}`, accessToken, {
       method: 'DELETE',
     }),
+
+  testScan: (visibleText = '', hiddenText = '') =>
+    request('/test-scan', null, {
+      method: 'POST',
+      body: JSON.stringify({ visible_text: visibleText, hidden_text: hiddenText }),
+    }),
 }

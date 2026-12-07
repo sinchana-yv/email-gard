@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import html as html_lib
 import logging
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
@@ -28,6 +29,14 @@ LABEL_BLOCKED = "AI-Guard/Blocked"
 GENESIS_HASH = "0" * 64
 
 _user_sync_locks: dict[str, asyncio.Lock] = {}
+_creds_cache_lock = threading.Lock()
+_creds_cache: dict[str, Credentials] = {}
+
+
+def invalidate_gmail_credentials_cache(user_id: str) -> None:
+    """Drop cached Google OAuth credentials for a user (e.g., after token reconnect)."""
+    with _creds_cache_lock:
+        _creds_cache.pop(user_id, None)
 
 
 def _get_user_lock(user_id: str) -> asyncio.Lock:
@@ -121,29 +130,38 @@ def append_audit_chain_entry(
 
 
 def build_gmail_service_for_user(user_id: str) -> Any:
-    """Decrypt refresh token from Supabase Vault and return an authorized Gmail service."""
+    """Return an authorized Gmail service using cached OAuth credentials when valid."""
     settings = get_settings()
     if not settings.google_oauth_configured:
         raise RuntimeError(
             "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be configured in backend/.env."
         )
 
-    sb = get_supabase_admin()
-    rpc_res = sb.rpc("get_gmail_refresh_token", {"p_user_id": user_id}).execute()
-    refresh_token = rpc_res.data
-    if not refresh_token or not isinstance(refresh_token, str):
-        raise ValueError("No Gmail refresh token stored for this user.")
+    with _creds_cache_lock:
+        creds = _creds_cache.get(user_id)
 
-    creds = Credentials(
-        token=None,
-        refresh_token=refresh_token,
-        token_uri="https://oauth2.googleapis.com/token",
-        client_id=settings.google_client_id,
-        client_secret=settings.google_client_secret,
-        scopes=GMAIL_SCOPES,
-    )
+    if creds is None:
+        sb = get_supabase_admin()
+        rpc_res = sb.rpc("get_gmail_refresh_token", {"p_user_id": user_id}).execute()
+        refresh_token = rpc_res.data
+        if not refresh_token or not isinstance(refresh_token, str):
+            raise ValueError("No Gmail refresh token stored for this user.")
+
+        creds = Credentials(
+            token=None,
+            refresh_token=refresh_token,
+            token_uri="https://oauth2.googleapis.com/token",
+            client_id=settings.google_client_id,
+            client_secret=settings.google_client_secret,
+            scopes=GMAIL_SCOPES,
+        )
+        with _creds_cache_lock:
+            _creds_cache[user_id] = creds
+
     if not creds.valid:
-        creds.refresh(Request())
+        with _creds_cache_lock:
+            if not creds.valid:
+                creds.refresh(Request())
 
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
@@ -210,6 +228,7 @@ def apply_ai_guard_label(
     label_ids: dict[str, str],
     gmail_message_id: str,
     verdict: str,
+    current_labels: set[str] | None = None,
 ) -> None:
     """Apply matching AI-Guard label on a Gmail message and remove the conflicting one."""
     sus_id = label_ids.get("suspicious")
@@ -218,19 +237,19 @@ def apply_ai_guard_label(
     remove_labels: list[str] = []
 
     if verdict == "blocked":
-        if blk_id:
+        if blk_id and (current_labels is None or blk_id not in current_labels):
             add_labels.append(blk_id)
-        if sus_id:
+        if sus_id and (current_labels is None or sus_id in current_labels):
             remove_labels.append(sus_id)
     elif verdict == "suspicious":
-        if sus_id:
+        if sus_id and (current_labels is None or sus_id not in current_labels):
             add_labels.append(sus_id)
-        if blk_id:
+        if blk_id and (current_labels is None or blk_id in current_labels):
             remove_labels.append(blk_id)
     else:
-        if sus_id:
+        if sus_id and (current_labels is None or sus_id in current_labels):
             remove_labels.append(sus_id)
-        if blk_id:
+        if blk_id and (current_labels is None or blk_id in current_labels):
             remove_labels.append(blk_id)
 
     if not add_labels and not remove_labels:
@@ -261,30 +280,29 @@ def _determine_folder(gmail_labels: list[str]) -> str:
     return "ARCHIVE"
 
 
-def scan_and_upsert_message(
+def upsert_scanned_message(
     service: Any,
     user_id: str,
     gmail_message_id: str,
+    msg_resp: dict[str, Any],
+    extracted: dict[str, Any],
+    scan_res: dict[str, Any],
     label_ids: dict[str, str],
     apply_label: bool = True,
     event_type: str = "scan",
     record_audit: bool = True,
 ) -> dict[str, Any]:
-    """Fetch raw Gmail message, run extractor + scanner, label in Gmail, upsert scan_results."""
-    msg_resp = (
-        service.users()
-        .messages()
-        .get(userId="me", id=gmail_message_id, format="raw")
-        .execute()
-    )
-    raw_bytes = decode_gmail_raw_b64(msg_resp["raw"])
-    extracted = extract_email_views(raw_bytes)
-    scan_res = scanner.scan_extracted_email(extracted)
-
-    if apply_label:
-        apply_ai_guard_label(service, label_ids, gmail_message_id, scan_res["verdict"])
-
+    """Label a scanned Gmail message and upsert its metadata into scan_results."""
     gmail_labels = list(msg_resp.get("labelIds") or [])
+    if apply_label:
+        apply_ai_guard_label(
+            service,
+            label_ids,
+            gmail_message_id,
+            scan_res["verdict"],
+            current_labels=set(gmail_labels),
+        )
+
     is_unread = "UNREAD" in gmail_labels
     received_at = _internal_date_to_iso(msg_resp.get("internalDate"))
     decoded_snippet = html_lib.unescape(msg_resp.get("snippet") or "")
@@ -341,6 +359,39 @@ def scan_and_upsert_message(
         "row": saved_row,
         "gmail_labels": gmail_labels,
     }
+
+
+def scan_and_upsert_message(
+    service: Any,
+    user_id: str,
+    gmail_message_id: str,
+    label_ids: dict[str, str],
+    apply_label: bool = True,
+    event_type: str = "scan",
+    record_audit: bool = True,
+) -> dict[str, Any]:
+    """Fetch raw Gmail message, run extractor + scanner, label in Gmail, upsert scan_results."""
+    msg_resp = (
+        service.users()
+        .messages()
+        .get(userId="me", id=gmail_message_id, format="raw")
+        .execute()
+    )
+    raw_bytes = decode_gmail_raw_b64(msg_resp["raw"])
+    extracted = extract_email_views(raw_bytes)
+    scan_res = scanner.scan_extracted_email(extracted)
+    return upsert_scanned_message(
+        service=service,
+        user_id=user_id,
+        gmail_message_id=gmail_message_id,
+        msg_resp=msg_resp,
+        extracted=extracted,
+        scan_res=scan_res,
+        label_ids=label_ids,
+        apply_label=apply_label,
+        event_type=event_type,
+        record_audit=record_audit,
+    )
 
 
 def _sync_user_mailbox_sync(user_id: str, force_full: bool = False) -> dict[str, Any]:
