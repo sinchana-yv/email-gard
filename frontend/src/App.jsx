@@ -127,6 +127,9 @@ export default function App() {
   const connectedUserRef = useRef(null)
   const searchInputRef = useRef(null)
   const toastTimerRef = useRef(null)
+  const detailCacheRef = useRef(new Map())
+  const folderCacheRef = useRef(new Map())
+  const selectedMsgIdRef = useRef(null)
   const isMailFolder = MAIL_FOLDERS.some((f) => f.id === folder)
 
   const showToast = useCallback((message, tone = 'info') => {
@@ -160,10 +163,17 @@ export default function App() {
     async (targetFolder = folder) => {
       if (!session?.access_token) return
       if (!MAIL_FOLDERS.some((f) => f.id === targetFolder)) return
-      setLoadingList(true)
+      const cached = folderCacheRef.current.get(targetFolder)
+      if (cached) {
+        setMessages(cached.messages || [])
+        if (cached.counts) setCounts(cached.counts)
+      } else {
+        setLoadingList(true)
+      }
       setBannerError('')
       try {
         const data = await api.getMessages(session.access_token, targetFolder)
+        folderCacheRef.current.set(targetFolder, data)
         setMessages(data.messages || [])
         if (data.counts) setCounts(data.counts)
       } catch (err) {
@@ -309,19 +319,36 @@ export default function App() {
 
   const handleSelectMessage = useCallback(
     async (msg) => {
-      setSelectedMsgId(msg.gmail_message_id)
-      setLoadingDetail(true)
+      const msgId = msg.gmail_message_id
+      selectedMsgIdRef.current = msgId
+      setSelectedMsgId(msgId)
       setDetailError('')
-      try {
-        const data = await api.getMessageDetail(
-          session.access_token,
-          msg.gmail_message_id
-        )
-        setDetail(data)
-      } catch (err) {
-        setDetailError(err.message || 'Failed to load email detail.')
-      } finally {
+
+      const cached = detailCacheRef.current.get(msgId)
+      if (cached) {
+        setDetail(cached)
         setLoadingDetail(false)
+        return
+      }
+
+      setLoadingDetail(true)
+      try {
+        const data = await api.getMessageDetail(session.access_token, msgId)
+        if (detailCacheRef.current.size >= 100) {
+          detailCacheRef.current.clear()
+        }
+        detailCacheRef.current.set(msgId, data)
+        if (selectedMsgIdRef.current === msgId) {
+          setDetail(data)
+        }
+      } catch (err) {
+        if (selectedMsgIdRef.current === msgId) {
+          setDetailError(err.message || 'Failed to load email detail.')
+        }
+      } finally {
+        if (selectedMsgIdRef.current === msgId) {
+          setLoadingDetail(false)
+        }
       }
     },
     [session?.access_token]
@@ -338,6 +365,8 @@ export default function App() {
     setBannerError('')
     try {
       await api.syncMailbox(session.access_token, full)
+      folderCacheRef.current.clear()
+      if (full) detailCacheRef.current.clear()
       if (isMailFolder) {
         await fetchMessages(folder)
       }
@@ -355,6 +384,8 @@ export default function App() {
     setBannerError('')
     try {
       const res = await api.submitFeedback(session.access_token, scanId, action, notes)
+      detailCacheRef.current.delete(res.gmail_message_id)
+      folderCacheRef.current.clear()
       setDetail((prev) =>
         prev
           ? {
@@ -391,6 +422,8 @@ export default function App() {
     if (session?.user?.id) {
       sessionStorage.removeItem(`gg_connected_${session.user.id}`)
     }
+    detailCacheRef.current.clear()
+    folderCacheRef.current.clear()
     await supabase.auth.signOut()
     setMessages([])
     setDetail(null)

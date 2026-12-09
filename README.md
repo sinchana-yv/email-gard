@@ -10,8 +10,9 @@ Real-time indirect prompt-injection firewall for Gmail built with **React + Vite
   - **PDF (`PyMuPDF`)**: Extracts white/near-white text, `< 2pt` text, and unclipped off-page coordinates (`INFINITE_RECT`).
   - **DOCX (`python-docx`)**: Extracts `w:vanish` hidden runs, `< 2pt` / white text, and `word/comments.xml`.
   - **Link & Pixel Firewall**: Flags `javascript:` URIs, domain mismatches, exfil query params, and 1x1 exfiltration tracking pixels.
-- **Hybrid DeBERTa-v3 + Rule Scanner** (`backend/app/scanner.py`): Combines Tier 0 regex rules, chunked DeBERTa-v3 inference, DMARC/DKIM/SPF sender trust (`0.1–0.5`), transactional disclaimer false-positive guard, and OWASP LLM01 tactic tagging.
-- **Gmail Auto-Labeling & 4s Poller** (`backend/app/poller.py`): Syncs via `users.history.list` and applies `AI-Guard/Blocked` and `AI-Guard/Suspicious` labels in Gmail.
+- **Hybrid DeBERTa-v3 + Rule Scanner** (`backend/app/scanner.py`): Combines Tier 0 regex rules, batched DeBERTa-v3 inference, DMARC/DKIM/SPF sender trust (`0.1–0.5`), transactional disclaimer false-positive guard, and OWASP LLM01 tactic tagging.
+- **Gmail Auto-Labeling & 4s Poller** (`backend/app/poller.py`): Syncs via `users.history.list` with parallel raw message fetching/labeling, per-thread Gmail service connection reuse, and `AI-Guard/Blocked` + `AI-Guard/Suspicious` labels in Gmail.
+- **Low-Latency API & UI** (`backend/app/main.py`, `frontend/src/App.jsx`): GZip response compression, parallel Supabase + Gmail detail fetching, TTL response caching, and client-side folder/message stale-while-revalidate caching.
 - **Gmail-Style 3-Pane Web UI** (`frontend/`):
   - **Safe View (Sanitized)** (`<iframe sandbox="">`) vs. **X-Ray View (AI Context)**
   - **AI Agent Sandbox (`Simulate AI Reader`)** comparing raw unprotected context vs. `/api/v1/email/{id}/sanitized`
@@ -52,7 +53,7 @@ Install & run with Python 3.11:
 ```bash
 cd backend
 python -m venv .venv
-.venv\Scripts\activate
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 uvicorn app.main:app --port 8000
 ```

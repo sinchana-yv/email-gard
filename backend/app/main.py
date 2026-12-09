@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import html as html_lib
 import logging
 import secrets
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -16,6 +18,7 @@ from typing import Any
 import pymupdf as fitz
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from googleapiclient.errors import HttpError
 from pydantic import BaseModel
 
@@ -32,6 +35,7 @@ from app.poller import (
     ensure_ai_guard_labels,
     invalidate_gmail_credentials_cache,
     scan_and_upsert_message,
+    scan_and_upsert_messages_batch,
     sync_user_mailbox,
     upsert_scanned_message,
 )
@@ -79,6 +83,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
 # ---------------------------------------------------------------------------
@@ -299,7 +304,7 @@ async def connect_gmail(
             "synced_count": 0,
         }
 
-    sync_res = await sync_user_mailbox(user_id, force_full=True)
+    sync_res = await sync_user_mailbox(user_id, force_full=False)
     return {
         "status": "connected",
         "email": user_email,
@@ -413,23 +418,31 @@ def _fetch_mailbox_messages_sync(user_id: str, folder: str) -> dict[str, Any]:
             for row in scan_res.data or []:
                 scans_by_msg[row["gmail_message_id"]] = row
 
+        missing_ids = [mid for mid in msg_ids if mid not in scans_by_msg]
+        scanned_by_msg: dict[str, dict[str, Any]] = {}
+        if missing_ids:
+            batch_results = scan_and_upsert_messages_batch(
+                user_id=user_id,
+                msg_ids=missing_ids,
+                label_ids=label_ids,
+                apply_label=True,
+            )
+            for item in batch_results:
+                row = item.get("row") or {}
+                mid = row.get("gmail_message_id")
+                if mid:
+                    scanned_by_msg[mid] = item
+
         for msg_id in msg_ids:
             scan_row = scans_by_msg.get(msg_id)
-            if scan_row is None:
-                # Scan newly encountered message inline once and store metadata
-                try:
-                    scanned = scan_and_upsert_message(
-                        service, user_id, msg_id, label_ids, apply_label=True
-                    )
-                    scan_row = scanned["row"]
-                    summary = _scan_row_to_summary(scan_row)
-                    summary["labels"] = scanned["gmail_labels"]
-                    messages.append(summary)
-                except Exception as exc:
-                    logger.warning("Inline scan failed for %s: %s", msg_id, exc)
-            else:
-                # Use cached scan_results metadata — avoids 25 redundant Gmail API calls per load
+            if scan_row is not None:
+                # Use cached scan_results metadata — avoids redundant Gmail API calls per load
                 messages.append(_scan_row_to_summary(scan_row))
+            elif msg_id in scanned_by_msg:
+                scanned = scanned_by_msg[msg_id]
+                summary = _scan_row_to_summary(scanned["row"])
+                summary["labels"] = scanned["gmail_labels"]
+                messages.append(summary)
     except HttpError as exc:
         if exc.resp.status in (403, 429):
             logger.warning("Gmail rate limit on list; serving cached scan_results for %s", user_id)
@@ -493,36 +506,61 @@ async def list_mailbox_messages(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+_DETAIL_CACHE_TTL_SECONDS = 120.0
+_detail_cache_lock = threading.Lock()
+_detail_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+
+
+def _invalidate_detail_cache(user_id: str, gmail_message_id: str) -> None:
+    with _detail_cache_lock:
+        _detail_cache.pop((user_id, gmail_message_id), None)
+
+
 def _fetch_message_detail_sync(user_id: str, gmail_message_id: str) -> dict[str, Any]:
+    now = time.monotonic()
+    with _detail_cache_lock:
+        cached = _detail_cache.get((user_id, gmail_message_id))
+        if cached is not None and cached[0] > now:
+            return cached[1]
+
     sb = get_supabase_admin()
-    service = build_gmail_service_for_user(user_id)
 
-    conn_res = (
-        sb.table("user_connections")
-        .select("label_ids")
-        .eq("user_id", user_id)
-        .limit(1)
-        .execute()
-    )
-    cached_labels = (conn_res.data[0].get("label_ids") if conn_res.data else None) or {}
+    def _fetch_db() -> tuple[dict[str, str], dict[str, Any] | None]:
+        conn_res = (
+            sb.table("user_connections")
+            .select("label_ids")
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        labels = (conn_res.data[0].get("label_ids") if conn_res.data else None) or {}
+        existing_res = (
+            sb.table("scan_results")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("gmail_message_id", gmail_message_id)
+            .limit(1)
+            .execute()
+        )
+        return labels, (existing_res.data[0] if existing_res.data else None)
+
+    def _fetch_gmail() -> tuple[Any, dict[str, Any]]:
+        svc = build_gmail_service_for_user(user_id)
+        resp = (
+            svc.users()
+            .messages()
+            .get(userId="me", id=gmail_message_id, format="raw")
+            .execute()
+        )
+        return svc, resp
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        db_fut = pool.submit(_fetch_db)
+        gmail_fut = pool.submit(_fetch_gmail)
+        cached_labels, existing_row = db_fut.result()
+        service, msg_resp = gmail_fut.result()
+
     label_ids = ensure_ai_guard_labels(service, cached_labels)
-
-    existing_res = (
-        sb.table("scan_results")
-        .select("*")
-        .eq("user_id", user_id)
-        .eq("gmail_message_id", gmail_message_id)
-        .limit(1)
-        .execute()
-    )
-    existing_row = existing_res.data[0] if existing_res.data else None
-
-    msg_resp = (
-        service.users()
-        .messages()
-        .get(userId="me", id=gmail_message_id, format="raw")
-        .execute()
-    )
     raw_bytes = decode_gmail_raw_b64(msg_resp["raw"])
     extracted = extract_email_views(raw_bytes)
 
@@ -577,7 +615,7 @@ def _fetch_message_detail_sync(user_id: str, gmail_message_id: str) -> dict[str,
 
     gmail_labels = list(msg_resp.get("labelIds") or [])
 
-    return {
+    result_payload = {
         "id": scan_id,
         "gmail_message_id": gmail_message_id,
         "thread_id": msg_resp.get("threadId"),
@@ -620,6 +658,14 @@ def _fetch_message_detail_sync(user_id: str, gmail_message_id: str) -> dict[str,
             "signal_breakdown": scan_res["signal_breakdown"],
         },
     }
+    with _detail_cache_lock:
+        if len(_detail_cache) >= 256:
+            _detail_cache.clear()
+        _detail_cache[(user_id, gmail_message_id)] = (
+            time.monotonic() + _DETAIL_CACHE_TTL_SECONDS,
+            result_payload,
+        )
+    return result_payload
 
 
 @app.get("/api/v1/mailbox/messages/{gmail_message_id}")
@@ -744,6 +790,7 @@ def _submit_feedback_sync(
     cached_labels = (conn_res.data[0].get("label_ids") if conn_res.data else None) or {}
     label_ids = ensure_ai_guard_labels(service, cached_labels)
     apply_ai_guard_label(service, label_ids, gmail_message_id, new_verdict)
+    _invalidate_detail_cache(user_id, gmail_message_id)
 
     return {
         "status": "ok",

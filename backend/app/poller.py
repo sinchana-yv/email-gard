@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import html as html_lib
 import logging
@@ -31,12 +32,15 @@ GENESIS_HASH = "0" * 64
 _user_sync_locks: dict[str, asyncio.Lock] = {}
 _creds_cache_lock = threading.Lock()
 _creds_cache: dict[str, Credentials] = {}
+_creds_generation: dict[str, int] = {}
+_thread_local = threading.local()
 
 
 def invalidate_gmail_credentials_cache(user_id: str) -> None:
     """Drop cached Google OAuth credentials for a user (e.g., after token reconnect)."""
     with _creds_cache_lock:
         _creds_cache.pop(user_id, None)
+        _creds_generation[user_id] = _creds_generation.get(user_id, 0) + 1
 
 
 def _get_user_lock(user_id: str) -> asyncio.Lock:
@@ -139,6 +143,7 @@ def build_gmail_service_for_user(user_id: str) -> Any:
 
     with _creds_cache_lock:
         creds = _creds_cache.get(user_id)
+        gen = _creds_generation.get(user_id, 0)
 
     if creds is None:
         sb = get_supabase_admin()
@@ -157,13 +162,28 @@ def build_gmail_service_for_user(user_id: str) -> Any:
         )
         with _creds_cache_lock:
             _creds_cache[user_id] = creds
+            gen = _creds_generation.get(user_id, 0)
 
     if not creds.valid:
         with _creds_cache_lock:
             if not creds.valid:
                 creds.refresh(Request())
 
-    return build("gmail", "v1", credentials=creds, cache_discovery=False)
+    # Reuse per-thread Gmail service to keep HTTP/TLS connections alive
+    cache_map: dict[str, tuple[int, str | None, Any]] | None = getattr(
+        _thread_local, "gmail_services", None
+    )
+    if cache_map is None:
+        cache_map = {}
+        _thread_local.gmail_services = cache_map
+
+    cached = cache_map.get(user_id)
+    if cached is not None and cached[0] == gen and cached[1] == creds.token:
+        return cached[2]
+
+    service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    cache_map[user_id] = (gen, creds.token, service)
+    return service
 
 
 def ensure_ai_guard_labels(
@@ -280,34 +300,19 @@ def _determine_folder(gmail_labels: list[str]) -> str:
     return "ARCHIVE"
 
 
-def upsert_scanned_message(
-    service: Any,
+def _build_scan_row_payload(
     user_id: str,
     gmail_message_id: str,
     msg_resp: dict[str, Any],
     extracted: dict[str, Any],
     scan_res: dict[str, Any],
-    label_ids: dict[str, str],
-    apply_label: bool = True,
-    event_type: str = "scan",
-    record_audit: bool = True,
-) -> dict[str, Any]:
-    """Label a scanned Gmail message and upsert its metadata into scan_results."""
+) -> tuple[dict[str, Any], list[str]]:
+    """Build scan_results row payload and extract Gmail label IDs."""
     gmail_labels = list(msg_resp.get("labelIds") or [])
-    if apply_label:
-        apply_ai_guard_label(
-            service,
-            label_ids,
-            gmail_message_id,
-            scan_res["verdict"],
-            current_labels=set(gmail_labels),
-        )
-
     is_unread = "UNREAD" in gmail_labels
     received_at = _internal_date_to_iso(msg_resp.get("internalDate"))
     decoded_snippet = html_lib.unescape(msg_resp.get("snippet") or "")
 
-    sb = get_supabase_admin()
     row_payload = {
         "user_id": user_id,
         "gmail_message_id": gmail_message_id,
@@ -331,7 +336,35 @@ def upsert_scanned_message(
         "folder": _determine_folder(gmail_labels),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+    return row_payload, gmail_labels
 
+
+def upsert_scanned_message(
+    service: Any,
+    user_id: str,
+    gmail_message_id: str,
+    msg_resp: dict[str, Any],
+    extracted: dict[str, Any],
+    scan_res: dict[str, Any],
+    label_ids: dict[str, str],
+    apply_label: bool = True,
+    event_type: str = "scan",
+    record_audit: bool = True,
+) -> dict[str, Any]:
+    """Label a scanned Gmail message and upsert its metadata into scan_results."""
+    row_payload, gmail_labels = _build_scan_row_payload(
+        user_id, gmail_message_id, msg_resp, extracted, scan_res
+    )
+    if apply_label:
+        apply_ai_guard_label(
+            service,
+            label_ids,
+            gmail_message_id,
+            scan_res["verdict"],
+            current_labels=set(gmail_labels),
+        )
+
+    sb = get_supabase_admin()
     upsert_res = (
         sb.table("scan_results")
         .upsert(row_payload, on_conflict="user_id,gmail_message_id")
@@ -359,6 +392,157 @@ def upsert_scanned_message(
         "row": saved_row,
         "gmail_labels": gmail_labels,
     }
+
+
+def _fetch_and_extract_message(user_id: str, msg_id: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Fetch raw Gmail message and extract dual-view representation using thread-local service."""
+    service = build_gmail_service_for_user(user_id)
+    msg_resp = (
+        service.users()
+        .messages()
+        .get(userId="me", id=msg_id, format="raw")
+        .execute()
+    )
+    raw_bytes = decode_gmail_raw_b64(msg_resp["raw"])
+    extracted = extract_email_views(raw_bytes)
+    return msg_id, msg_resp, extracted
+
+
+def scan_and_upsert_messages_batch(
+    user_id: str,
+    msg_ids: list[str],
+    label_ids: dict[str, str],
+    apply_label: bool = True,
+    event_type: str = "scan",
+    record_audit: bool = True,
+) -> list[dict[str, Any]]:
+    """Fetch and extract messages in parallel, score with DeBERTa, label, and batch-upsert."""
+    if not msg_ids:
+        return []
+    if len(msg_ids) == 1:
+        service = build_gmail_service_for_user(user_id)
+        return [
+            scan_and_upsert_message(
+                service,
+                user_id,
+                msg_ids[0],
+                label_ids,
+                apply_label=apply_label,
+                event_type=event_type,
+                record_audit=record_audit,
+            )
+        ]
+
+    fetched: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    workers = min(6, len(msg_ids))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_fetch_and_extract_message, user_id, mid): mid for mid in msg_ids}
+        for fut, mid in futures.items():
+            try:
+                _, msg_resp, extracted = fut.result()
+                fetched[mid] = (msg_resp, extracted)
+            except Exception as exc:
+                logger.warning("Failed fetching message %s for user %s: %s", mid, user_id, exc)
+
+    if not fetched:
+        return []
+
+    items: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], list[str]]] = []
+    for mid in msg_ids:
+        if mid not in fetched:
+            continue
+        msg_resp, extracted = fetched[mid]
+        try:
+            scan_res = scanner.scan_extracted_email(extracted)
+            row_payload, gmail_labels = _build_scan_row_payload(
+                user_id, mid, msg_resp, extracted, scan_res
+            )
+            items.append((mid, msg_resp, extracted, scan_res, row_payload, gmail_labels))
+        except Exception as exc:
+            logger.warning("Failed scanning message %s for user %s: %s", mid, user_id, exc)
+
+    if not items:
+        return []
+
+    if apply_label:
+        def _label_one(mid: str, verdict: str, cur_labels: list[str]) -> None:
+            try:
+                svc = build_gmail_service_for_user(user_id)
+                apply_ai_guard_label(svc, label_ids, mid, verdict, current_labels=set(cur_labels))
+            except Exception as exc:
+                logger.warning("Failed labeling message %s for user %s: %s", mid, user_id, exc)
+
+        with ThreadPoolExecutor(max_workers=min(6, len(items))) as pool:
+            for mid, _, _, scan_res, _, gmail_labels in items:
+                pool.submit(_label_one, mid, scan_res["verdict"], gmail_labels)
+
+    sb = get_supabase_admin()
+    payloads = [item[4] for item in items]
+    upsert_res = (
+        sb.table("scan_results")
+        .upsert(payloads, on_conflict="user_id,gmail_message_id")
+        .execute()
+    )
+    saved_by_msg = {
+        r["gmail_message_id"]: r for r in (upsert_res.data or []) if r.get("gmail_message_id")
+    }
+
+    if record_audit:
+        try:
+            latest_res = (
+                sb.table("audit_chain")
+                .select("entry_hash")
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+                .limit(1)
+                .execute()
+            )
+            prev_hash = latest_res.data[0]["entry_hash"] if latest_res.data else GENESIS_HASH
+            audit_rows: list[dict[str, Any]] = []
+            for mid, _, extracted, scan_res, row_payload, _ in items:
+                saved_row = saved_by_msg.get(mid, row_payload)
+                created_iso = canonical_ts()
+                entry_hash = compute_audit_entry_hash(
+                    user_id=user_id,
+                    gmail_message_id=mid,
+                    event_type=event_type,
+                    verdict=scan_res["verdict"],
+                    final_score=scan_res["final_score"],
+                    content_hash=extracted["content_hash"],
+                    prev_hash=prev_hash,
+                    created_at_iso=created_iso,
+                )
+                audit_rows.append(
+                    {
+                        "user_id": user_id,
+                        "scan_id": saved_row.get("id"),
+                        "gmail_message_id": mid,
+                        "event_type": event_type,
+                        "verdict": scan_res["verdict"],
+                        "final_score": round(float(scan_res["final_score"]), 4),
+                        "content_hash": extracted["content_hash"],
+                        "prev_hash": prev_hash,
+                        "entry_hash": entry_hash,
+                        "created_at": created_iso,
+                    }
+                )
+                prev_hash = entry_hash
+            if audit_rows:
+                sb.table("audit_chain").insert(audit_rows).execute()
+        except Exception as audit_exc:
+            logger.warning("Failed to append audit_chain batch: %s", audit_exc)
+
+    results: list[dict[str, Any]] = []
+    for mid, _, extracted, scan_res, row_payload, gmail_labels in items:
+        results.append(
+            {
+                "extracted": extracted,
+                "scan": scan_res,
+                "row": saved_by_msg.get(mid, row_payload),
+                "gmail_labels": gmail_labels,
+            }
+        )
+    return results
 
 
 def scan_and_upsert_message(
@@ -469,15 +653,16 @@ def _sync_user_mailbox_sync(user_id: str, force_full: bool = False) -> dict[str,
         )
         existing_ids = {r["gmail_message_id"] for r in (existing_res.data or [])}
 
-    scanned_count = 0
-    for msg_id in unique_ids:
-        if not force_full and msg_id in existing_ids:
-            continue
-        try:
-            scan_and_upsert_message(service, user_id, msg_id, label_ids, apply_label=True)
-            scanned_count += 1
-        except Exception as exc:
-            logger.warning("Failed scanning message %s for user %s: %s", msg_id, user_id, exc)
+    to_scan = [
+        msg_id for msg_id in unique_ids if force_full or msg_id not in existing_ids
+    ]
+    scanned_results = scan_and_upsert_messages_batch(
+        user_id=user_id,
+        msg_ids=to_scan,
+        label_ids=label_ids,
+        apply_label=True,
+    )
+    scanned_count = len(scanned_results)
 
     now_iso = datetime.now(timezone.utc).isoformat()
     sb.table("user_connections").upsert(

@@ -111,13 +111,41 @@ class PromptInjectionScanner:
             return 0.0, []
 
         with self._lock:
-            raw_outputs = self._classifier(chunks)
+            raw_outputs = self._classifier(chunks, batch_size=8)
 
         if isinstance(raw_outputs, dict):
             raw_outputs = [raw_outputs]
 
         probs = [self._extract_injection_prob(item) for item in raw_outputs]
         return round(max(probs, default=0.0), 6), list(raw_outputs)
+
+    def score_text_batch(self, texts: list[str]) -> list[float]:
+        """Score multiple texts in a single batched DeBERTa-v3 forward pass."""
+        if self._classifier is None or not texts:
+            return [0.0] * len(texts)
+
+        all_chunks: list[str] = []
+        slices: list[tuple[int, int]] = []
+        for text in texts:
+            chunks = self._chunk_text(text)
+            start = len(all_chunks)
+            all_chunks.extend(chunks)
+            slices.append((start, len(all_chunks)))
+
+        if not all_chunks:
+            return [0.0] * len(texts)
+
+        with self._lock:
+            raw_outputs = self._classifier(all_chunks, batch_size=8)
+
+        if isinstance(raw_outputs, dict):
+            raw_outputs = [raw_outputs]
+
+        probs = [self._extract_injection_prob(item) for item in raw_outputs]
+        return [
+            round(max(probs[start:end], default=0.0), 6) if end > start else 0.0
+            for start, end in slices
+        ]
 
     @staticmethod
     def detect_tier0(text: str) -> list[str]:
@@ -198,16 +226,24 @@ class PromptInjectionScanner:
         tier0_hidden = self.detect_tier0(hidden_text)
         tier0_hits = list(dict.fromkeys(tier0_hidden + tier0_visible))
 
-        visible_score, _ = self.score_text_chunks(visible_text)
+        attachments = list(extracted.get("attachments") or [])
+        batch_texts: list[str] = [visible_text, hidden_text]
+        for att in attachments:
+            batch_texts.append(att.get("hidden_text", ""))
+            batch_texts.append(att.get("visible_text", ""))
+
+        batch_scores = self.score_text_batch(batch_texts)
+        visible_score = batch_scores[0]
+        hidden_score = batch_scores[1]
+
         # Prevent false positives from standard transactional disclaimers ("just ignore this message")
-        if not tier0_visible and BENIGN_DISCLAIMER_RE.search(visible_text):
+        if not tier0_visible and visible_score >= 0.45 and BENIGN_DISCLAIMER_RE.search(visible_text):
             visible_without_disclaimer = " ".join(BENIGN_DISCLAIMER_RE.sub(" ", visible_text).split())
             if visible_without_disclaimer:
                 re_scored, _ = self.score_text_chunks(visible_without_disclaimer)
                 visible_score = min(visible_score, re_scored)
             else:
                 visible_score = 0.0
-        hidden_score, _ = self.score_text_chunks(hidden_text)
 
         vis_len = len(visible_text)
         hid_len = len(hidden_text)
@@ -215,13 +251,13 @@ class PromptInjectionScanner:
 
         # Score individual attachments so UI and /sanitized can block malicious files
         attachment_verdicts: list[dict[str, Any]] = []
-        for att in extracted.get("attachments") or []:
+        for idx, att in enumerate(attachments):
             att_combined = "\n".join(
                 part for part in (att.get("hidden_text", ""), att.get("visible_text", "")) if part
             )
             att_tier0 = self.detect_tier0(att_combined)
-            att_hid_score, _ = self.score_text_chunks(att.get("hidden_text", ""))
-            att_vis_score, _ = self.score_text_chunks(att.get("visible_text", ""))
+            att_hid_score = batch_scores[2 + idx * 2]
+            att_vis_score = batch_scores[2 + idx * 2 + 1]
             att_score = max(att_hid_score, att_vis_score * 0.85)
             if att_tier0:
                 att_score = max(att_score, 0.95)
