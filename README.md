@@ -3,7 +3,7 @@
 Real-time indirect prompt-injection firewall for Gmail built with **React + Vite + Tailwind CSS** (`frontend/`), **Python 3.11 + FastAPI** (`backend/`), **`protectai/deberta-v3-base-prompt-injection`**, and **Supabase** (Auth, Postgres with RLS, Vault, and Realtime).
 
 ## Key Features
-- **Privacy-First Architecture**: Streams raw emails and attachments in memory from Gmail API (`format="raw"`). Never stores raw email bodies or full attachments in Postgres—only SHA-256 `content_hash`, risk scores, signal breakdowns, and redacted previews (`<= 500` chars).
+- **Privacy-First Architecture**: Streams raw emails and attachments in memory from Gmail API (`format="raw"`). Never stores raw email bodies or full attachments in Postgres—only SHA-256 `content_hash`, risk scores, signal breakdowns, and redacted previews
 - **Encrypted OAuth Tokens**: Stores Google OAuth `provider_refresh_token` encrypted inside **Supabase Vault** via `SECURITY DEFINER` RPCs restricted to `service_role`.
 - **Dual-View Content & Document Extractors** (`backend/app/extractors.py`):
   - **HTML**: Separates human-visible HTML from stealth hidden content (`display:none`, `visibility:hidden`, `opacity:0`, `aria-hidden`, `hidden`, off-screen CSS, leaf-evaluated `font-size <= 2px` / white-on-white CSS, HTML comments, zero-width Unicode).
